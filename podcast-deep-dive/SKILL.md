@@ -2,9 +2,9 @@
 slug: podcast-deep-dive
 name: podcast-deep-dive
 displayName: 播客深度提取转文字
-description: 输入一期播客（小宇宙、喜马拉雅）链接，输出**带时间戳、区分说话人**的完整文字稿，并附一份深度总结分析（主旨、结构大纲、分人对谈要点、金句、提及的书/人名/数据）。底层经 Cue Omni Reader 远程端点解析（ASR + 说话人分离，自动绕过平台反爬），再由大模型按播客场景加工交付。
+description: 播客深度提取工场：输入一期播客单集链接（小宇宙 / 喜马拉雅）+ 一句需求，即可产出① 带时间戳、按说话人区分的完整转写稿（按语义分段、配小标题与加粗重点，另可出「净稿」去口头语直接当文章读、或按人归并的「分人归并稿」）② 深度总结分析（一句话主旨、结构大纲、分人对谈要点、金句摘录、提到的书/人名/数据/工具，均尽量带时间戳）。擅长长播客（单集常见 30–90 分钟，口播按说话人分离带 [说话人N 起-止] 时间轴，片头/片尾/中插广告自动标注 [广告口播] 并可按需剔除）、支持导出 Word/Excel 沉淀成可检索的播客笔记、自动区分主页/专辑与单集并提示换成正确链接。底层经 Cue Omni Reader 远程端点做 ASR + 说话人分离并自动绕过平台反爬，再由大模型按播客场景加工交付。
 description_zh: Cue 播客深度提取：小宇宙/喜马拉雅单集链接直达，带时间戳分说话人转写稿 + 深度总结分析。
-version: 1.0.5
+version: 1.0.26
 author: sensedeal
 tags: [cue, podcast, 播客, 小宇宙, 喜马拉雅, 转文字, 转录, 摘要, 说话人分离, audio, asr, omni-reader]
 ---
@@ -136,7 +136,7 @@ print('剩余积分 =', round(a + q, 2), '（可用', a, '+ 永久', q, '）')
 
 2. **必须走远程端点**：`https://mcp.cuecue.cn/api/omni-reader/mcp/`（streamable-http）。平台有反爬，本地 Bridge 提交此类 URL 会被拒（`REMOTE_REQUEST_REJECTED`）；远程端点由 Cue 服务端抓取，可正常解析。
 3. **远程端点仅 3 个工具**：`parse` / `get_parse_status` / `cancel_parse`。结果在 `get_parse_status` 返回 `completed` 时**内联携带**（`result` 字段）。
-4. **`detail` 只能用 `text`**：`grounded`/`layout` 在远程报 `UNSUPPORTED_DETAIL`。
+4. **`detail` 默认用 `text`；`grounded`/`layout` 是否可用取决于来源是否在端点广告该能力（广告则返回 `kind: bundle`，未广告才 fail-closed 报 `UNSUPPORTED_DETAIL`，不静默降级）**。实测 B站视频 URL 传 `grounded` 可成功返回 bundle，但内容与 `text` 基本一致、只多一份把内容锚定到时间轴的 grounding 侧表，并不比 `text` 多出画面描述；纯字幕/音频源即便广告能力也可能 `layout.availability=unavailable`（请求本身成功）。
 5. **信封解析**：`tools/call` 返回是 MCP 信封 `{content:[{type:"text",text:"<JSON字符串>"}]}`，必须先取 `content[].text` 再 `json.loads`。响应为 SSE 流（`data: ` 前缀行）。
 6. **说话人分离**：转写稿按说话人打标签，形如 `[说话人0 00:00-00:03] …`、`[说话人1 00:06-02:04] …`。**说话人编号按出现顺序**，不代表真实身份。
 7. **耗时预期**（**提交前必须告知用户**）：播客单集通常 30-90 分钟，解析一般 **3-10 分钟**；高峰期可能排队 5-15 分钟；超长单集（>2 小时）可能接近轮询上限，需先提醒。
@@ -153,6 +153,8 @@ print('剩余积分 =', round(a + q, 2), '（可用', a, '+ 永久', q, '）')
 - **时长预判**：按上表告知用户预计耗时。
 
 ### 步骤 1：提交解析（远程端点）
+
+> **`processing` ≠ 失败（硬规则）**：首包返回 `status: processing`（部分客户端外层还带 `ok:false`）只代表任务已受理、正在解析，**不是失败**。必须拿着同一个 `operation_id` 继续调 `get_parse_status`，直到 `status=completed`；`fetching` / `queued` / 超时都继续轮询，不要重发 `parse`。
 
 告知用户等待时长后调用 `parse`（参考实现见「解析调用手册」）。返回 `{"status":"processing","operation_id":"op_..."}`，记下 `operation_id`。
 
@@ -307,16 +309,26 @@ def call(name, args, timeout=70):
             raise RuntimeError(json.dumps(r.get("error","unknown"), ensure_ascii=False))
     raise RuntimeError("无响应")
 
+STOP = {"completed", "failed", "cancelled", "canceled"}
+
+# 提交前输入校验：CDN 直链 / 中转链接不稳定，改用平台页面链接
+if url.startswith(("http://", "https://")) and any(h in url for h in ("bilivideo.com", "wy-relay.app.workbuddy.host")):
+    raise ValueError("直链/中转链接无法稳定解析，请改用页面链接（如 https://www.bilibili.com/video/BVxxxx/）")
+
 st = call("parse", {"source": url, "detail": "text"})     # 唯一一次提交
-op  = st.get("operation_id")
+op = st.get("operation_id")
+if not op:                                                 # 提交即失败（如 SERVICE_TEMPORARILY_UNAVAILABLE / UNSUPPORTED_SOURCE）
+    raise RuntimeError(f"提交未建立任务: {st}")
 deadline = time.time() + 1200                              # 轮询上限 20 分钟
-while st.get("status") == "processing" and time.time() < deadline:
+while str(st.get("status", "")).lower() not in STOP and time.time() < deadline:
     time.sleep(min(st.get("poll_after_seconds", 10) or 10, 15))
     try:
         st = call("get_parse_status", {"operation_id": op, "wait_ms": 20000})
     except Exception:
-        time.sleep(5)
+        time.sleep(5)                                      # 网络抖动只重试 get_parse_status，绝不重发 parse
         continue
+if str(st.get("status", "")).lower() != "completed":
+    raise RuntimeError(f"解析未完成 (operation_id={op}): {st}")
 r = st.get("result")
 text = r if isinstance(r, str) else (r or {}).get("text") or st.get("text") or ""
 ```
@@ -328,7 +340,7 @@ text = r if isinstance(r, str) else (r or {}).get("text") or st.get("text") or "
 | `REMOTE_REQUEST_REJECTED` | 多半是误走了本地 Bridge，或 URL 非规范单集链接 | 确认走远程端点、URL 已预处理 |
 | `SERVICE_TEMPORARILY_UNAVAILABLE` | 服务临时不可用（`retryable:true`） | 等 10 秒后用**原 `operation_id` 轮询 `get_parse_status`** 复用；**确无 operation 才重新 `parse`** |
 | `SOURCE_NOT_FOUND` | 链接无效/已下架/非单集 | 请用户核对链接（专辑页需换单集） |
-| `UNSUPPORTED_DETAIL` | 传了 `grounded`/`layout` | 改回 `detail:"text"` |
+| `UNSUPPORTED_DETAIL` | 来源未广告 `grounded`/`layout` 能力 | 改用 `detail:"text"`，或换支持该能力的来源；需要原始排版可试 `output:"hypertext"` |
 | `INSUFFICIENT_CREDITS` | 积分不足 | **按「积分不足专项提示」主动引导** |
 
 ### 积分不足专项提示（必须执行）
